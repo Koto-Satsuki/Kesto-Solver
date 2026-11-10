@@ -31,8 +31,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const stateBudgetInput = byId('state-budget');
     const stateBudgetValue = byId('state-budget-value');
     const btnResetSettings = byId('btn-reset-settings');
-
-    // ---- Controls added from script (index.html stays unchanged) ----
     const actionsEl = btnSolve.parentElement;
     const playbackEl = btnPrev.parentElement;
 
@@ -63,7 +61,6 @@ document.addEventListener('DOMContentLoaded', () => {
     countsEl.id = 'board-counts';
     solverMessage.after(countsEl);
 
-    // ---- State ----
     const makeGrid = () => Array.from({ length: SIZE }, () => Array(SIZE).fill('.'));
     const cloneGrid = (g) => g.map((row) => row.slice());
 
@@ -91,7 +88,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const defaultSearchSettings = { timeSeconds: 60, stateMillions: 30 };
 
-    // ---- Helpers ----
     function setMessage(text, tone = 'muted') {
         solverMessage.textContent = text;
         solverMessage.style.color = TONES[tone] || TONES.muted;
@@ -143,7 +139,6 @@ document.addEventListener('DOMContentLoaded', () => {
         countsEl.style.color = mismatch && (blocks > 0 || targets > 0) ? TONES.warn : TONES.muted;
     }
 
-    // ---- Search settings ----
     const formatSeconds = (value) => {
         const seconds = Number(value);
         return seconds.toFixed(seconds % 1 === 0 ? 0 : 1) + 's';
@@ -201,7 +196,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // ---- Grid rendering ----
     function updateCellClass(cell, r, c) {
         cell.className = 'cell';
         if (bgGrid[r][c] === '#') cell.classList.add('wall');
@@ -241,13 +235,12 @@ document.addEventListener('DOMContentLoaded', () => {
         updateCounts();
     }
 
-    // ---- Editing (pointer events: mouse, touch and pen) ----
+
     function canEdit() {
         return !isSolving && solutionControls.classList.contains('hidden');
     }
 
-    // Painting with the tool a cell already shows erases that layer. The first cell of a
-    // stroke decides whether the whole stroke paints or erases, so dragging does not flicker.
+
     let strokeErases = false;
 
     function cellHasTool(r, c) {
@@ -389,7 +382,6 @@ document.addEventListener('DOMContentLoaded', () => {
         saveGrid();
     });
 
-    // ---- Solving (Web Worker with main-thread fallback) ----
     function solveOnMainThread(payload) {
         if (typeof Solver === 'undefined') throw new Error('solver.js did not load.');
         const solver = new Solver(payload.bgGrid, payload.fgGrid);
@@ -420,8 +412,6 @@ document.addEventListener('DOMContentLoaded', () => {
             };
 
             try {
-                // Same URL (including any ?v= cache-buster) as the <script> tag, so the worker
-                // never runs a different solver.js than the page.
                 const solverTag = typeof document.querySelector === 'function'
                     ? document.querySelector('script[src*="solver.js"]')
                     : null;
@@ -552,7 +542,6 @@ self.onmessage = (e) => {
         }
     }
 
-    // ---- Playback ----
     function getBlocksFromState(state) {
         const blocks = [];
         for (let i = 0; i < SIZE * SIZE; i++) {
@@ -573,8 +562,6 @@ self.onmessage = (e) => {
             const dir = playbackPath[i - 1];
             const prevBlocks = playbackIdentities[i - 1].map((pos, id) => ({ r: pos.r, c: pos.c, id }));
 
-            // Blocks never pass each other along the movement axis, so matching
-            // them by sorted order keeps every block's identity.
             const sortFn = (dir === 'U' || dir === 'D')
                 ? (a, b) => (a.c !== b.c ? a.c - b.c : a.r - b.r)
                 : (a, b) => (a.r !== b.r ? a.r - b.r : a.c - b.c);
