@@ -19,8 +19,8 @@
     --color-path-bg: #1f1f1f;
     --text-primary: var(--color-text);
     --text-secondary: var(--color-secondary);
-    --font-main: "Gill Sans MT", "Gill Sans", Calibri, "Trebuchet MS", sans-serif;
-    --font-mono: "Gill Sans MT", "Gill Sans", Calibri, "Trebuchet MS", sans-serif;
+    --font-main: "Saira", "Trebuchet MS", sans-serif;
+    --font-mono: var(--font-main);
     --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.3);
     --shadow-pressed: 0 8px 20px rgba(0, 0, 0, 0.5);
 }
