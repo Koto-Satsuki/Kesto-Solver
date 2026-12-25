@@ -531,7 +531,11 @@ self.onmessage = async (e) => {
             const nonOptimal = /not proven/i.test(result.message || '');
             const stats = result.searchStats;
             const detail = stats
-                ? ' · ' + stats.states.toLocaleString('en-US') + ' states · Lookahead ' + stats.lookahead + (stats.workers > 1 ? ' · ' + stats.workers + ' workers' : '')
+                ? ' · ' + stats.states.toLocaleString('en-US') + ' states'
+                    + ' · ' + (stats.forwardOnly ? 'Forward finish' : 'Bidirectional')
+                    + ' (' + stats.forwardDepth + ' + ' + stats.backwardDepth + ')'
+                    + ' · ' + stats.symmetries + ' symmetries'
+                    + (stats.workers > 1 ? ' · ' + stats.workers + ' workers' : '')
                 : '';
             setMessage(result.message + ' · ' + (elapsed / 1000).toFixed(2) + 's' + detail,
                 nonOptimal ? 'warn' : 'ok');
