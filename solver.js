@@ -268,7 +268,8 @@ class DepthSet {
         const oldKeys = this.keys;
         const oldDepth = this.depth;
         // Skip one intermediate rehash in high-budget searches.
-        this.slots *= this.slots === 2097152 && this.budget >= 4000000 ? 4 : 2;
+        this.slots *= this.slots === 2097152 && this.budget >= 4000000
+            ? (this.forwardHeavy && this.budget >= 12000000 ? 8 : 4) : 2;
         this.mask = this.slots - 1;
         this.limit = Math.floor(this.slots * 0.75);
         this.keys = new Int32Array(this.slots * 2);
@@ -367,6 +368,8 @@ class Solver {
         this.nlo = 0;
         this.nhi = 0;
 
+        this.wallLo = packLo(this.rowWalls);
+        this.wallHi = packHi(this.rowWalls);
         this.initDistances();
     }
 
@@ -460,6 +463,38 @@ class Solver {
         rows[5] = (hi >>> 8) & 255;
         rows[6] = (hi >>> 16) & 255;
         rows[7] = hi >>> 24;
+    }
+
+    // Shift both 32-bit halves together. For vertical moves, propagate
+    // blocked cells from the leading edge through each group of four rows.
+    forwardMove(a, b, d) {
+        if (d >= 2) {
+            const t = d === 2 ? this.fwdL : this.fwdR;
+            this.nlo = t[0][a&255] | t[1][a>>>8&255]<<8 | t[2][a>>>16&255]<<16 | t[3][a>>>24]<<24;
+            this.nhi = t[4][b&255] | t[5][b>>>8&255]<<8 | t[6][b>>>16&255]<<16 | t[7][b>>>24]<<24;
+        } else if (d === 0) {
+            let l = a & ((this.wallLo << 8) | 255);
+            l |= a & (l << 8);
+            l |= a & (l << 8);
+            l |= a & (l << 8);
+            let h = b & ((this.wallHi << 8) | ((this.wallLo | l) >>> 24));
+            h |= b & (h << 8);
+            h |= b & (h << 8);
+            h |= b & (h << 8);
+            this.nlo = l | ((a ^ l) >>> 8) | ((b ^ h) << 24);
+            this.nhi = h | ((b ^ h) >>> 8);
+        } else {
+            let h = b & ((this.wallHi >>> 8) | 0xff000000);
+            h |= b & (h >>> 8);
+            h |= b & (h >>> 8);
+            h |= b & (h >>> 8);
+            let l = a & ((this.wallLo >>> 8) | ((this.wallHi | h) << 24));
+            l |= a & (l >>> 8);
+            l |= a & (l >>> 8);
+            l |= a & (l >>> 8);
+            this.nhi = h | ((b ^ h) << 8) | ((a ^ l) >>> 24);
+            this.nlo = l | ((a ^ l) << 8);
+        }
     }
 
     // One move of every block. The result is left in this.nlo / this.nhi.
@@ -592,15 +627,60 @@ class Solver {
         };
     }
 
-    // A main-diagonal reflection swaps U/L and D/R. Only identify the
-    // two orientations if the entire puzzle is invariant under reflection.
-    initReverseFilter() {
-        this.symmetric = this.rowWalls.every((x, i) => x === this.colWalls[i]);
-        for (const [a, b] of [[this.startLo, this.startHi], [this.goalLo, this.goalHi]]) {
-            this.transpose(a, b);
-            if (a !== this.ta || b !== this.tb) this.symmetric = false;
+    // Bit 0 transposes, bit 1 mirrors columns, bit 2 mirrors rows.
+    // Only automorphisms fixing both endpoints can share a depth label.
+    initSymmetries() {
+        this.transforms = [];
+        for (let t = 1; t < 8; t++) {
+            let ok = true;
+            for (const rows of [this.rowWalls, this.rowBlocks, this.rowTargets]) {
+                for (let r = 0; r < 8 && ok; r++) for (let c = 0; c < 8; c++) {
+                    const y = (t & 1 ? c : r) ^ (t & 4 ? 7 : 0);
+                    const x = (t & 1 ? r : c) ^ (t & 2 ? 7 : 0);
+                    if (((rows[r] >>> c) ^ (rows[y] >>> x)) & 1) { ok = false; break; }
+                }
+            }
+            if (ok) this.transforms.push(t);
         }
+        this.symmetric = this.transforms.length > 0;
+        this.needsTranspose = this.transforms.some(t => t & 1);
+        this.single = this.transforms.length === 1 ? this.transforms[0] : 0;
+    }
 
+    flipColumns(x) {
+        x = ((x & 0x55555555) << 1) | ((x >>> 1) & 0x55555555);
+        x = ((x & 0x33333333) << 2) | ((x >>> 2) & 0x33333333);
+        return ((x & 0x0f0f0f0f) << 4) | ((x >>> 4) & 0x0f0f0f0f);
+    }
+
+    flipRows(x) {
+        return (x << 24) | ((x & 0xff00) << 8) | ((x >>> 8) & 0xff00) | (x >>> 24);
+    }
+
+    canonical(a, b) {
+        this.ca = a;
+        this.cb = b;
+        if (!this.symmetric) return;
+        if (this.single === 1 || this.single === 2) {
+            const h = this.single === 1 ? this.tb : this.flipColumns(b);
+            if (h > b) return;
+            const l = this.single === 1 ? this.ta : this.flipColumns(a);
+            if (h < b || l < a) { this.ca = l; this.cb = h; }
+            return;
+        }
+        for (let i = 0; i < this.transforms.length; i++) {
+            const t = this.transforms[i];
+            let l = t & 1 ? this.ta : a, h = t & 1 ? this.tb : b;
+            if (t & 2) { l = this.flipColumns(l); h = this.flipColumns(h); }
+            if (t & 4) { const tmp = l; l = this.flipRows(h); h = this.flipRows(tmp); }
+            if (h < this.cb || (h === this.cb && l < this.ca)) {
+                this.ca = l; this.cb = h;
+            }
+        }
+    }
+
+    initReverseFilter() {
+        this.initSymmetries();
         // For each pair of lines, cache which directions have at least
         // one preimage on BOTH lines. Full segments may stay stationary.
         this.pairs = Array.from({length:4}, (_,d) => Array(4));
@@ -621,7 +701,7 @@ class Solver {
             return pair;
         });
         this.horizontal = build(this.revRows);
-        this.vertical = this.symmetric ? this.horizontal : build(this.revCols);
+        this.vertical = this.transforms.includes(1) ? this.horizontal : build(this.revCols);
     }
 
     transpose(a, b) {
@@ -636,16 +716,6 @@ class Solver {
         b ^= t ^ (t << 14);
         this.ta = (a & 0x0f0f0f0f) | ((b & 0x0f0f0f0f) << 4);
         this.tb = ((a >>> 4) & 0x0f0f0f0f) | (b & 0xf0f0f0f0);
-    }
-
-    canonical(a, b) {
-        if (this.symmetric && (this.tb < b || (this.tb === b && this.ta < a))) {
-            this.ca = this.ta;
-            this.cb = this.tb;
-        } else {
-            this.ca = a;
-            this.cb = b;
-        }
     }
 
     lookup(set, a, b) {
@@ -858,6 +928,35 @@ class Solver {
         return out.buf.subarray(0,2*out.n);
     }
 
+    expandForward(fFront, next, seen, nextDepth, deadline, maxStates, stop, forwardOnly) {
+        for (let i = 0; i < fFront.n; i++) {
+            const lo = fFront.buf[2 * i];
+            const hi = fFront.buf[2 * i + 1];
+            for (let d = 0; d < 4; d++) {
+                this.forwardMove(lo, hi, d);
+                if (this.needsTranspose) this.transpose(this.nlo, this.nhi);
+                this.canonical(this.nlo, this.nhi);
+                const nlo = this.ca, nhi = this.cb;
+                if (nlo === lo && nhi === hi) continue;
+                const full = seen.count >= maxStates;
+                const tag = full ? seen.get(nlo, nhi) : seen.insert(nlo, nhi, nextDepth * 2);
+                if (full && tag === -1) return stop('states');
+                if (tag === -1) next.push(nlo, nhi);
+                else if ((tag & 1) !== 0) {
+                    const other = tag >>> 1;
+                    const result = this.rebuildExactPath(seen, nlo, nhi, nextDepth, other);
+                    result.searchStats = { states: seen.count, symmetries: this.transforms.length+1, forwardOnly, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: nextDepth, backwardDepth: other };
+                    return { done: true, result };
+                }
+            }
+            if ((i & 1023) === 1023) {
+                if (Date.now() > deadline) return stop('time');
+                if (seen.count > maxStates) return stop('states');
+            }
+        }
+        return null;
+    }
+
     *layers(deadline,maxStates,parallel) {
         this.initReverseFilter();
         this.parallelWorkers=1;
@@ -880,6 +979,7 @@ class Solver {
         bFront.push(this.goalLo, this.goalHi);
         let fDepth = 0;
         let bDepth = 0;
+        let forwardOnly = false;
 
         const stop = (reason) => ({
             done: false,
@@ -891,34 +991,15 @@ class Solver {
             if (Date.now() > deadline) return stop('time');
             if (seen.count > maxStates) return stop('states');
 
-            if (fFront.n * forwardWeight <= bFront.n) {
+            // After the pilot layers, a sustained lead indicates much
+            // faster growth on the reverse side. Keep the existing goal
+            // ball for intersections while extending only the start side.
+            if (fDepth >= 6 && fDepth >= bDepth + 3) forwardOnly = seen.forwardHeavy = true;
+            if (forwardOnly || fFront.n * forwardWeight <= bFront.n) {
                 const nextDepth = fDepth + 1;
                 const next = new PairList();
-                for (let i = 0; i < fFront.n; i++) {
-                    const lo = fFront.buf[2 * i];
-                    const hi = fFront.buf[2 * i + 1];
-                    for (let d = 0; d < 4; d++) {
-                        this.move(lo, hi, d);
-                        if (this.symmetric) this.transpose(this.nlo, this.nhi);
-                        this.canonical(this.nlo, this.nhi);
-                        const nlo = this.ca, nhi = this.cb;
-                        if (nlo === lo && nhi === hi) continue;
-                        const full = seen.count >= maxStates;
-                        const tag = full ? seen.get(nlo, nhi) : seen.insert(nlo, nhi, nextDepth * 2);
-                        if (full && tag === -1) return stop('states');
-                        if (tag === -1) next.push(nlo, nhi);
-                        else if ((tag & 1) !== 0) {
-                            const other = tag >>> 1;
-                            const result = this.rebuildExactPath(seen, nlo, nhi, nextDepth, other);
-                            result.searchStats = { states: seen.count, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: nextDepth, backwardDepth: other };
-                            return { done: true, result };
-                        }
-                    }
-                    if ((i & 1023) === 1023) {
-                        if (Date.now() > deadline) return stop('time');
-                        if (seen.count > maxStates) return stop('states');
-                    }
-                }
+                const hit = this.expandForward(fFront, next, seen, nextDepth, deadline, maxStates, stop, forwardOnly);
+                if (hit) return hit;
                 fFront = next;
                 fDepth = nextDepth;
             } else {
@@ -938,7 +1019,7 @@ class Solver {
                         else if ((tag & 1) !== 1) {
                             const other = tag >>> 1;
                             const result = this.rebuildExactPath(seen, plo, phi, other, nextDepth);
-                            result.searchStats = { states: seen.count, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: other, backwardDepth: nextDepth };
+                            result.searchStats = { states: seen.count, symmetries: this.transforms.length+1, forwardOnly, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: other, backwardDepth: nextDepth };
                             return { done: true, result };
                         }
                     }
