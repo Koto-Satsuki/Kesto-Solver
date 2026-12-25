@@ -1,24 +1,24 @@
-// BGM via the official YouTube embed. The player only loads after a click,
-// because browsers block autoplay with sound.
+// BGM from a local audio file (bgm.mp3, next to index.html). No visible player.
 (() => {
     'use strict';
 
-    const VIDEO_ID = 'oAuHI0tzCEk';
     const button = document.getElementById('btn-bgm');
-    const holder = document.getElementById('bgm-player');
+    const audio = new Audio('bgm.mp3');
+    audio.loop = true;
+    audio.volume = 0.4;           // 0 (silent) to 1 (full)
+    audio.preload = 'none';       // download only after the first click
+
+    audio.addEventListener('play', () => { button.textContent = '■ Stop BGM'; });
+    audio.addEventListener('pause', () => { button.textContent = '♪ Play BGM'; });
 
     button.addEventListener('click', () => {
-        if (holder.firstChild) {
-            holder.textContent = '';          // removing the iframe stops the music
-            button.textContent = '♪ Play BGM';
+        if (!audio.paused) {
+            audio.pause();
             return;
         }
-        const frame = document.createElement('iframe');
-        frame.src = `https://www.youtube.com/embed/${VIDEO_ID}?autoplay=1&loop=1&playlist=${VIDEO_ID}&playsinline=1`;
-        frame.title = 'Background music';
-        frame.allow = 'autoplay; encrypted-media';
-        frame.referrerPolicy = 'strict-origin-when-cross-origin';
-        holder.appendChild(frame);
-        button.textContent = '■ Stop BGM';
+        audio.play().catch((err) => {
+            console.warn('Could not play bgm.mp3', err);
+            button.textContent = 'BGM unavailable';
+        });
     });
 })();
