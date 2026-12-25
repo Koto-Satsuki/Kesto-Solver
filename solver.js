@@ -1,5 +1,3 @@
-'use strict';
-
 // Kesto solver.
 //
 // Board: 8x8. Every move (U/D/L/R) pushes ALL blocks one cell in that direction.
@@ -592,45 +590,66 @@ class Solver {
         };
     }
 
-    // Number of states that move into the state currently held in this.rows / this.cols,
-    // for one direction (the size of the list fillPredecessors would produce).
-    countPredecessors(dir) {
-        let total = 1;
-        if (dir >= 2) {
-            for (let r = 0; r < 8; r++) {
-                const len = this.revRows[dir][r][this.rows[r]].length;
-                if (len === 0) return 0;
-                total *= len;
-            }
+    // A main-diagonal reflection swaps U/L and D/R. Only identify the
+    // two orientations if the entire puzzle is invariant under reflection.
+    initReverseFilter() {
+        this.symmetric = this.rowWalls.every((x, i) => x === this.colWalls[i]);
+        for (const [a, b] of [[this.startLo, this.startHi], [this.goalLo, this.goalHi]]) {
+            this.transpose(a, b);
+            if (a !== this.ta || b !== this.tb) this.symmetric = false;
+        }
+
+        // For each pair of lines, cache which directions have at least
+        // one preimage on BOTH lines. Full segments may stay stationary.
+        const build = tables => Array.from({length: 4}, (_, i) => {
+            const valid = r => Uint8Array.from({length: 256}, (_, x) =>
+                (tables[2][r][x].length ? 1 : 0) | (tables[3][r][x].length ? 2 : 0));
+            const a = valid(i * 2), b = valid(i * 2 + 1);
+            const pair = new Uint8Array(65536);
+            for (let x = 0; x < pair.length; x++) pair[x] = a[x & 255] & b[x >>> 8];
+            return pair;
+        });
+        this.horizontal = build(this.revRows);
+        this.vertical = this.symmetric ? this.horizontal : build(this.revCols);
+    }
+
+    transpose(a, b) {
+        const l = this.colLo, h = this.colHi;
+        const u = a & 255, v = a >>> 8 & 255, w = a >>> 16 & 255, x = a >>> 24;
+        const y = b & 255, z = b >>> 8 & 255, p = b >>> 16 & 255, q = b >>> 24;
+        this.ta = l[0][u] | l[1][v] | l[2][w] | l[3][x] | l[4][y] | l[5][z] | l[6][p] | l[7][q];
+        this.tb = h[0][u] | h[1][v] | h[2][w] | h[3][x] | h[4][y] | h[5][z] | h[6][p] | h[7][q];
+    }
+
+    canonical(a, b) {
+        if (this.symmetric && (this.tb < b || (this.tb === b && this.ta < a))) {
+            this.ca = this.ta;
+            this.cb = this.tb;
         } else {
-            const lineDir = dir === 0 ? 2 : 3;
-            for (let c = 0; c < 8; c++) {
-                const len = this.revCols[lineDir][c][this.cols[c]].length;
-                if (len === 0) return 0;
-                total *= len;
-            }
+            this.ca = a;
+            this.cb = b;
         }
-        return total;
     }
 
-    // Candidates a backward step over `front` would generate (counting stops once it passes `cap`).
-    backwardLevelCost(front, cap) {
-        let total = 0;
-        for (let i = 0; i < front.n; i++) {
-            this.unpack(front.buf[2 * i], front.buf[2 * i + 1]);
-            this.prepareColumns();
-            for (let d = 0; d < 4; d++) total += this.countPredecessors(d);
-            if (total > cap) return total;
-        }
-        return total;
+    lookup(set, a, b) {
+        if (!this.symmetric) return set.get(a, b);
+        this.transpose(a, b);
+        this.canonical(a, b);
+        return set.get(this.ca, this.cb);
     }
 
-    // Exact search: level-by-level BFS from the start and, in reverse, from the goal.
-    // Each round expands the side whose next level is cheaper to generate, counted in
-    // candidate states. Going backwards can branch into thousands of predecessors per
-    // state while going forwards is at most 4, so the cheaper side is often the start.
-    // Returns { done: true, result } or { done: false, reason: 'time' | 'states', stats }.
+    hasIncoming(a, b) {
+        const h = this.horizontal, v = this.vertical;
+        return (h[0][a & 65535] & h[1][a >>> 16] & h[2][b & 65535] & h[3][b >>> 16]) |
+            (v[0][this.ta & 65535] & v[1][this.ta >>> 16] & v[2][this.tb & 65535] & v[3][this.tb >>> 16]);
+    }
+
+    // Expand a complete BFS layer on the smaller side, giving a little
+    // more weight to reverse layers (they generate more candidates).
+    // The first intersection is optimal: before expanding, the disjoint
+    // balls exclude every path of length <= fDepth + bDepth.
     solveBidirectional(deadline, maxStates) {
+        this.initReverseFilter();
         const F = new DepthSet();
         const B = new DepthSet();
         F.insert(this.startLo, this.startHi, 0);
@@ -643,12 +662,6 @@ class Solver {
         let fDepth = 0;
         let bDepth = 0;
 
-        let bestLen = Infinity;
-        let bestLo = 0;
-        let bestHi = 0;
-        let bestF = 0;
-        let bestB = 0;
-
         const stop = (reason) => ({
             done: false,
             reason,
@@ -656,15 +669,10 @@ class Solver {
         });
 
         while (fFront.n > 0 && bFront.n > 0) {
-            // A path that has not been seen yet is at least fDepth + bDepth + 1 long.
-            if (bestLen !== Infinity && fDepth + bDepth + 1 >= bestLen) break;
             if (Date.now() > deadline) return stop('time');
             if (F.count + B.count > maxStates) return stop('states');
 
-            const forwardCost = fFront.n * 4;
-            const backwardCost = this.backwardLevelCost(bFront, forwardCost);
-
-            if (forwardCost <= backwardCost) {
+            if (fFront.n * 4 <= bFront.n * 5) {
                 const nextDepth = fDepth + 1;
                 const next = new PairList();
                 for (let i = 0; i < fFront.n; i++) {
@@ -672,15 +680,18 @@ class Solver {
                     const hi = fFront.buf[2 * i + 1];
                     for (let d = 0; d < 4; d++) {
                         this.move(lo, hi, d);
-                        const nlo = this.nlo;
-                        const nhi = this.nhi;
+                        if (this.symmetric) this.transpose(this.nlo, this.nhi);
+                        this.canonical(this.nlo, this.nhi);
+                        const nlo = this.ca, nhi = this.cb;
                         if (nlo === lo && nhi === hi) continue;
+                        if (F.count + B.count >= maxStates) return stop('states');
                         if (F.insert(nlo, nhi, nextDepth) !== -1) continue;
                         next.push(nlo, nhi);
                         const other = B.get(nlo, nhi);
-                        if (other !== -1 && nextDepth + other < bestLen) {
-                            bestLen = nextDepth + other;
-                            bestLo = nlo; bestHi = nhi; bestF = nextDepth; bestB = other;
+                        if (other !== -1) {
+                            const result = this.rebuildExactPath(F, B, nlo, nhi, nextDepth, other);
+                            result.searchStats = { states: F.count + B.count, forwardDepth: nextDepth, backwardDepth: other };
+                            return { done: true, result };
                         }
                     }
                     if ((i & 1023) === 1023) {
@@ -703,15 +714,22 @@ class Solver {
                         if (count < 0) return stop('states');
                         const buf = this.predBuf;
                         for (let k = 0; k < count; k++) {
-                            const plo = buf[2 * k];
-                            const phi = buf[2 * k + 1];
+                            let plo = buf[2 * k], phi = buf[2 * k + 1];
+                            this.transpose(plo, phi);
+                            // Every reachable non-start state has a last move.
+                            if (!this.hasIncoming(plo, phi) &&
+                                (plo !== this.startLo || phi !== this.startHi)) continue;
+                            this.canonical(plo, phi);
+                            plo = this.ca;
+                            phi = this.cb;
                             if (plo === lo && phi === hi) continue;
                             if (B.insert(plo, phi, nextDepth) !== -1) continue;
                             next.push(plo, phi);
                             const other = F.get(plo, phi);
-                            if (other !== -1 && nextDepth + other < bestLen) {
-                                bestLen = nextDepth + other;
-                                bestLo = plo; bestHi = phi; bestF = other; bestB = nextDepth;
+                            if (other !== -1) {
+                                const result = this.rebuildExactPath(F, B, plo, phi, other, nextDepth);
+                                result.searchStats = { states: F.count + B.count, forwardDepth: other, backwardDepth: nextDepth };
+                                return { done: true, result };
                             }
                         }
                     }
@@ -725,10 +743,7 @@ class Solver {
             }
         }
 
-        if (bestLen === Infinity) {
-            return { done: true, result: this.fail('No solution exists for this board.') };
-        }
-        return { done: true, result: this.rebuildExactPath(F, B, bestLo, bestHi, bestF, bestB) };
+        return { done: true, result: this.fail('No solution exists for this board.') };
     }
 
     // Walks from the meeting state back to the start (using forward depths) and on to the goal
@@ -747,7 +762,7 @@ class Solver {
                 if (count < 0) return this.fail('Internal error: too many predecessors while rebuilding the path.');
                 const buf = this.predBuf;
                 for (let k = 0; k < count; k++) {
-                    if (F.get(buf[2 * k], buf[2 * k + 1]) === level - 1) {
+                    if (this.lookup(F, buf[2 * k], buf[2 * k + 1]) === level - 1) {
                         prefix.push(d);
                         curLo = buf[2 * k];
                         curHi = buf[2 * k + 1];
@@ -767,7 +782,7 @@ class Solver {
             let found = false;
             for (let d = 0; d < 4 && !found; d++) {
                 this.move(curLo, curHi, d);
-                if (B.get(this.nlo, this.nhi) === level - 1) {
+                if (this.lookup(B, this.nlo, this.nhi) === level - 1) {
                     suffix.push(d);
                     curLo = this.nlo;
                     curHi = this.nhi;
@@ -913,3 +928,5 @@ class Solver {
         );
     }
 }
+
+
