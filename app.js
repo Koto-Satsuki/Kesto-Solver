@@ -419,11 +419,26 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? solverTag.src
                     : new URL('solver.js', document.baseURI).href;
                 const source = `importScripts(${JSON.stringify(solverUrl)});
-self.onmessage = (e) => {
+self.onmessage = async (e) => {
     const d = e.data;
     try {
         const solver = new Solver(d.bgGrid, d.fgGrid);
-        self.postMessage({ ok: true, result: solver.solve(d.maxNodes, d.maxMillis) });
+        const count = Math.min(9, self.navigator.hardwareConcurrency || 2);
+        let url = null;
+        let result;
+        try {
+            if (count > 1 && typeof Worker !== 'undefined') {
+                try {
+                    const source = 'importScripts(' + JSON.stringify(${JSON.stringify(solverUrl)}) + ');Solver.handleBatch(self);';
+                    url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+                } catch (_) { /* Use the existing worker alone. */ }
+            }
+            result = url ? await solver.solveParallel(d.maxNodes, d.maxMillis, () => new Worker(url), count)
+                         : solver.solve(d.maxNodes, d.maxMillis);
+        } finally {
+            if (url) URL.revokeObjectURL(url);
+        }
+        self.postMessage({ ok: true, result });
     } catch (err) {
         self.postMessage({ ok: false, error: String((err && err.message) || err) });
     }
@@ -489,7 +504,7 @@ self.onmessage = (e) => {
         runSolver(payload).then((result) => {
             if (token !== solveToken) return;
             setSolvingUI(false);
-            showResult(result, payload);
+            showResult(result, payload, performance.now() - startedAt);
         }).catch((err) => {
             if (token !== solveToken) return;
             console.error(err);
@@ -511,10 +526,15 @@ self.onmessage = (e) => {
         setMessage('Solve cancelled.');
     });
 
-    function showResult(result, payload) {
+    function showResult(result, payload, elapsed) {
         if (result.success) {
             const nonOptimal = /not proven/i.test(result.message || '');
-            setMessage(result.message, nonOptimal ? 'warn' : 'ok');
+            const stats = result.searchStats;
+            const detail = stats
+                ? ' · ' + stats.states.toLocaleString('en-US') + ' states · Lookahead ' + stats.lookahead + (stats.workers > 1 ? ' · ' + stats.workers + ' workers' : '')
+                : '';
+            setMessage(result.message + ' · ' + (elapsed / 1000).toFixed(2) + 's' + detail,
+                nonOptimal ? 'warn' : 'ok');
 
             playbackStates = result.states;
             playbackPath = result.path;
@@ -699,3 +719,6 @@ self.onmessage = (e) => {
     initSearchSettings();
     initGrid();
 });
+
+
+
