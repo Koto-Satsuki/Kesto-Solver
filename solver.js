@@ -267,7 +267,8 @@ class DepthSet {
     grow() {
         const oldKeys = this.keys;
         const oldDepth = this.depth;
-        this.slots *= 2;
+        // Skip one intermediate rehash in high-budget searches.
+        this.slots *= this.slots === 2097152 && this.budget >= 4000000 ? 4 : 2;
         this.mask = this.slots - 1;
         this.limit = Math.floor(this.slots * 0.75);
         this.keys = new Int32Array(this.slots * 2);
@@ -658,16 +659,18 @@ class Solver {
     // Store contiguous ranges, avoiding closures and sparse JS arrays.
     makePairs(tables, d, i) {
         const left = tables[d][2*i], right = tables[d][2*i+1];
-        const offsets = new Uint32Array(65537);
+        const offsets = new Uint32Array(65536);
         const values = new Uint16Array(65536);
         let n = 0;
         for (let key = 0; key < 65536; key++) {
-            offsets[key] = n;
+            const start = n;
             const a = left[key & 255], b = right[key >>> 8];
             for (let j = 0; j < a.length; j++)
                 for (let k = 0; k < b.length; k++) values[n++] = a[j] | b[k] << 8;
+            // Low half: range start. High half: count. Empty ranges
+            // can start at 65536 and wrap safely because count is zero.
+            offsets[key] = (start & 65535) | ((n - start) << 16);
         }
-        offsets[65536] = n;
         return { offsets, values };
     }
 
@@ -688,23 +691,34 @@ class Solver {
         return (mask & 15) && mask !== (reverse * 17);
     }
 
-    // Look back two extra moves, excluding self-loops and immediate
+    // Look back a bounded number of moves, excluding self-loops and immediate
     // reversals. A shortest path never repeats a board. Reaching the
     // start is always sufficient. Look only for a witness and give
     // up conservatively if the local work limit is exceeded.
-    probe(a, b, x, y, mask, d, lo, hi, depth = 2) {
-        if (depth === 2) this.workLeft = 64;
+    probe(a, b, x, y, mask, d, lo, hi, depth = this.lookahead) {
+        if (depth === this.lookahead) {
+            this.workLeft = this.workLimit;
+            // Probe-local graph traversal. Collisions cause a revisit only.
+            // Compare both words before skipping any vertex.
+            if (++this.stamp >= 0x7fffffff) { this.memo.fill(0); this.stamp = 1; }
+            this.rootLo=lo;this.rootHi=hi;
+        }
+        const memo=this.memo;
+        const hash=Math.imul(a ^ Math.imul(b,0x9e3779b9),0x85ebca6b)>>>23;
+        if (memo[hash]===this.stamp && memo[hash+512]===a && memo[hash+1024]===b) return false;
+        memo[hash]=this.stamp;memo[hash+512]=a;memo[hash+1024]=b;
+
         for (let k = 0; k < 4; k++) {
             if (!(mask & (1 << k)) || (k === (d ^ 1) && (mask & (16 << k)))) continue;
             const l = k < 2 ? x : a, h = k < 2 ? y : b;
             const p = this.pairs[k];
             const a0 = l & 65535, a1 = l >>> 16, a2 = h & 65535, a3 = h >>> 16;
-            const e0 = p[0].offsets, e1 = p[1].offsets, e2 = p[2].offsets, e3 = p[3].offsets;
+            const t0 = p[0].offsets[a0], t1 = p[1].offsets[a1], t2 = p[2].offsets[a2], t3 = p[3].offsets[a3];
             const v0 = p[0].values, v1 = p[1].values, v2 = p[2].values, v3 = p[3].values;
-            const end0 = e0[a0+1], end1 = e1[a1+1], end2 = e2[a2+1], end3 = e3[a3+1];
-            for (let j0=e0[a0]; j0<end0; j0++) for (let j1=e1[a1]; j1<end1; j1++) {
+            const end0 = (t0 & 65535) + (t0 >>> 16), end1 = (t1 & 65535) + (t1 >>> 16), end2 = (t2 & 65535) + (t2 >>> 16), end3 = (t3 & 65535) + (t3 >>> 16);
+            for (let j0=t0 & 65535; j0<end0; j0++) for (let j1=t1 & 65535; j1<end1; j1++) {
                 const u = v0[j0] | v1[j1] << 16;
-                for (let j2=e2[a2]; j2<end2; j2++) for (let j3=e3[a3]; j3<end3; j3++) {
+                for (let j2=t2 & 65535; j2<end2; j2++) for (let j3=t3 & 65535; j3<end3; j3++) {
                     if (--this.workLeft < 0) return true;
                     const v = v2[j2] | v3[j3] << 16;
                     if (l === u && h === v) continue;
@@ -712,6 +726,7 @@ class Solver {
                     const z = k < 2 ? this.ta : u, w = k < 2 ? this.tb : v;
                     if (z === lo && w === hi) continue;
                     if (z === this.startLo && w === this.startHi) return true;
+                    if (z===this.rootLo && w===this.rootHi) continue;
                     const flags = k < 2 ? this.incoming(z, w, u, v) : this.incoming(u, v, this.ta, this.tb);
                     if (!this.viable(flags, k)) continue;
                     if (depth === 1 || this.probe(z, w, k < 2 ? u : this.ta, k < 2 ? v : this.tb, flags, k, a, b, depth - 1)) return true;
@@ -720,15 +735,142 @@ class Solver {
         }
         return false;
     }
-    // Expand a complete BFS layer on the smaller side.
+    // In the tightest mode, favor backward expansion when fronts are close.
     // The first intersection is optimal: before expanding, the disjoint
     // balls exclude every path of length <= fDepth + bDepth.
-    solveBidirectional(deadline, maxStates) {
+    // Keep the synchronous API. A coordinator can also resolve layer
+    // requests asynchronously without sharing the visited table.
+    solve(maxNodes = 3000000, maxMillis = 9500) {
+        const job = this.search(maxNodes, maxMillis, false);
+        return job.next().value;
+    }
+
+    async solveParallel(maxNodes, maxMillis, createWorker, count = 4) {
+        const pool = [];
+        const timers = new Set();
+        const size = Math.max(1, Math.min(9, count | 0));
+        if (size < 2 || !createWorker) return this.solve(maxNodes, maxMillis);
+        const job = this.search(maxNodes, maxMillis, true);
+        let enabled = true;
+        try {
+            let step = job.next();
+            while (!step.done) {
+                const {front, deadline} = step.value;
+                let blocks = null;
+                if (enabled) {
+                    try {
+                        while (pool.length < size) pool.push(createWorker());
+                        const tasks = pool.map((worker, i) => new Promise((resolve, reject) => {
+                            // Stripe the layer to spread expensive neighboring states.
+                            const data = new Int32Array(2 * Math.ceil((front.n - i) / size));
+                            for (let r = i, j = 0; r < front.n; r += size) {
+                                data[j++] = front.buf[2*r];
+                                data[j++] = front.buf[2*r+1];
+                            }
+                            const timer = setTimeout(() => reject(Error('Worker timeout')), Math.min(2147483647, Math.max(1, deadline-Date.now())));
+                            timers.add(timer);
+                            worker.onmessage = e => {
+                                clearTimeout(timer); timers.delete(timer);
+                                if (!e.data || e.data.error || (e.data.result !== null &&
+                                    (!(e.data.result instanceof Int32Array) || (e.data.result.length & 1))))
+                                    reject(Error('Invalid worker response'));
+                                else resolve(e.data.result);
+                            };
+                            worker.onerror = e => { clearTimeout(timer); timers.delete(timer); e.preventDefault?.(); reject(Error('Worker unavailable')); };
+                            worker.postMessage({data, deadline, bg:this.bgGrid, fg:this.fgGrid, depth:this.lookahead, limit:this.workLimit}, [data.buffer]);
+                        }));
+                        blocks = await Promise.all(tasks);
+                        this.parallelWorkers = size;
+                    } catch (_) {
+                        enabled = false;
+                        for (const worker of pool.splice(0)) worker.terminate();
+                    }
+                }
+                step = job.next(blocks);
+            }
+            return step.value;
+        } finally {
+            for (const timer of timers) clearTimeout(timer);
+            for (const worker of pool) worker.terminate();
+        }
+    }
+
+    static handleBatch(port) {
+        let solver;
+        port.onmessage = ({data: job}) => {
+            try {
+                if (!solver) {
+                    solver = new Solver(job.bg,job.fg);
+                    solver.initReverseFilter();
+                    solver.initProbes(job.depth,job.limit);
+                }
+                const result = solver.expandReverse({buf:job.data,n:job.data.length/2},job.deadline);
+                port.postMessage({result},result ? [result.buffer] : []);
+            } catch (e) { port.postMessage({error:String(e)}); }
+        };
+    }
+
+    initProbes(depth,limit) {
+        this.lookahead=depth;
+        this.workLimit=limit;
+        this.memo=new Int32Array(3*512);
+        this.stamp=0;
+    }
+    expandReverse(bFront,deadline) {
+        const out=new PairList();
+        let candidates=0;
+        for (let i = 0; i < bFront.n; i++) {
+            const lo = bFront.buf[2 * i];
+            const hi = bFront.buf[2 * i + 1];
+            this.transpose(lo, hi);
+            const x = this.ta, y = this.tb;
+            const mask = this.incoming(lo, hi, x, y);
+            for (let d = 0; d < 4; d++) {
+                if (!(mask & (1 << d))) continue;
+                const l = d < 2 ? x : lo, h = d < 2 ? y : hi;
+                const p = this.pairs[d];
+                const a0 = l & 65535, a1 = l >>> 16, a2 = h & 65535, a3 = h >>> 16;
+                const t0 = p[0].offsets[a0], t1 = p[1].offsets[a1], t2 = p[2].offsets[a2], t3 = p[3].offsets[a3];
+                const v0 = p[0].values, v1 = p[1].values, v2 = p[2].values, v3 = p[3].values;
+                const end0 = (t0 & 65535) + (t0 >>> 16), end1 = (t1 & 65535) + (t1 >>> 16), end2 = (t2 & 65535) + (t2 >>> 16), end3 = (t3 & 65535) + (t3 >>> 16);
+                for (let j0=t0 & 65535; j0<end0; j0++) for (let j1=t1 & 65535; j1<end1; j1++) {
+                    const u = v0[j0] | v1[j1] << 16;
+                    for (let j2=t2 & 65535; j2<end2; j2++) for (let j3=t3 & 65535; j3<end3; j3++) {
+                        if ((++candidates & 4095) === 0 && Date.now() > deadline) return null;
+                        const v = v2[j2] | v3[j3] << 16;
+                        if (u === l && v === h) continue;
+                        this.transpose(u, v);
+                        let plo = d < 2 ? this.ta : u, phi = d < 2 ? this.tb : v;
+                        const tx = d < 2 ? u : this.ta, ty = d < 2 ? v : this.tb;
+                        const flags = this.incoming(plo, phi, tx, ty);
+                        if ((plo !== this.startLo || phi !== this.startHi) && !this.viable(flags, d)) continue;
+                        this.ta = tx; this.tb = ty;
+                        this.canonical(plo, phi);
+                        const ca = this.ca, cb = this.cb;
+                        if (ca === lo && cb === hi) continue;
+                        if ((plo !== this.startLo || phi !== this.startHi) && !this.probe(plo, phi, tx, ty, flags, d, lo, hi)) continue;
+                        out.push(ca,cb);
+                    }
+                }
+            }
+            if ((i & 255) === 255 && Date.now()>deadline) return null;
+        }
+        return out.buf.subarray(0,2*out.n);
+    }
+
+    *layers(deadline,maxStates,parallel) {
         this.initReverseFilter();
-        let candidates = 0;
+        this.parallelWorkers=1;
+        const remaining = deadline - Date.now();
+        const tight = maxStates < 3500000 && remaining >= 55000;
+        const depth = tight ? 10 : parallel || maxStates < 5500000 && remaining >= 55000 ? 8
+                    : maxStates <= 12500000 && remaining >= 70000 ? 6 : 2;
+        this.initProbes(depth, depth === 10 ? 384 : depth === 8 ? 240 : depth === 6 ? 160 : 64);
+        const forwardWeight = depth >= 8 ? 2 : 1;
         // One shared visited table. Even labels come from the start,
         // odd labels from the goal. A collision reveals the other depth.
         const seen = new DepthSet();
+        seen.budget = maxStates;
         seen.insert(this.startLo, this.startHi, 0);
         seen.insert(this.goalLo, this.goalHi, 1);
 
@@ -749,7 +891,7 @@ class Solver {
             if (Date.now() > deadline) return stop('time');
             if (seen.count > maxStates) return stop('states');
 
-            if (fFront.n <= bFront.n) {
+            if (fFront.n * forwardWeight <= bFront.n) {
                 const nextDepth = fDepth + 1;
                 const next = new PairList();
                 for (let i = 0; i < fFront.n; i++) {
@@ -761,13 +903,14 @@ class Solver {
                         this.canonical(this.nlo, this.nhi);
                         const nlo = this.ca, nhi = this.cb;
                         if (nlo === lo && nhi === hi) continue;
-                        if (seen.count >= maxStates) return stop('states');
-                        const tag = seen.insert(nlo, nhi, nextDepth * 2);
+                        const full = seen.count >= maxStates;
+                        const tag = full ? seen.get(nlo, nhi) : seen.insert(nlo, nhi, nextDepth * 2);
+                        if (full && tag === -1) return stop('states');
                         if (tag === -1) next.push(nlo, nhi);
                         else if ((tag & 1) !== 0) {
                             const other = tag >>> 1;
                             const result = this.rebuildExactPath(seen, nlo, nhi, nextDepth, other);
-                            result.searchStats = { states: seen.count, forwardDepth: nextDepth, backwardDepth: other };
+                            result.searchStats = { states: seen.count, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: nextDepth, backwardDepth: other };
                             return { done: true, result };
                         }
                     }
@@ -781,52 +924,23 @@ class Solver {
             } else {
                 const nextDepth = bDepth + 1;
                 const next = new PairList();
-                for (let i = 0; i < bFront.n; i++) {
-                    const lo = bFront.buf[2 * i];
-                    const hi = bFront.buf[2 * i + 1];
-                    this.transpose(lo, hi);
-                    const x = this.ta, y = this.tb;
-                    const mask = this.incoming(lo, hi, x, y);
-                    for (let d = 0; d < 4; d++) {
-                        if (!(mask & (1 << d))) continue;
-                        const l = d < 2 ? x : lo, h = d < 2 ? y : hi;
-                        const p = this.pairs[d];
-                        const a0 = l & 65535, a1 = l >>> 16, a2 = h & 65535, a3 = h >>> 16;
-                        const e0 = p[0].offsets, e1 = p[1].offsets, e2 = p[2].offsets, e3 = p[3].offsets;
-                        const v0 = p[0].values, v1 = p[1].values, v2 = p[2].values, v3 = p[3].values;
-                        const end0 = e0[a0+1], end1 = e1[a1+1], end2 = e2[a2+1], end3 = e3[a3+1];
-                        for (let j0=e0[a0]; j0<end0; j0++) for (let j1=e1[a1]; j1<end1; j1++) {
-                            const u = v0[j0] | v1[j1] << 16;
-                            for (let j2=e2[a2]; j2<end2; j2++) for (let j3=e3[a3]; j3<end3; j3++) {
-                                if ((++candidates & 16383) === 0 && Date.now() > deadline) return stop('time');
-                                const v = v2[j2] | v3[j3] << 16;
-                                if (u === l && v === h) continue;
-                                this.transpose(u, v);
-                                let plo = d < 2 ? this.ta : u, phi = d < 2 ? this.tb : v;
-                                const tx = d < 2 ? u : this.ta, ty = d < 2 ? v : this.tb;
-                                const flags = this.incoming(plo, phi, tx, ty);
-                                if ((plo !== this.startLo || phi !== this.startHi) && !this.viable(flags, d)) continue;
-                                this.ta = tx; this.tb = ty;
-                                this.canonical(plo, phi);
-                                const ca = this.ca, cb = this.cb;
-                                if (ca === lo && cb === hi) continue;
-                                if ((plo !== this.startLo || phi !== this.startHi) && !this.probe(plo, phi, tx, ty, flags, d, lo, hi)) continue;
-                                plo = ca; phi = cb;
-                                if (seen.count >= maxStates) return stop('states');
-                                const tag = seen.insert(plo, phi, nextDepth * 2 + 1);
-                                if (tag === -1) next.push(plo, phi);
-                                else if ((tag & 1) !== 1) {
-                                    const other = tag >>> 1;
-                                    const result = this.rebuildExactPath(seen, plo, phi, other, nextDepth);
-                                    result.searchStats = { states: seen.count, forwardDepth: other, backwardDepth: nextDepth };
-                                    return { done: true, result };
-                                }
-                            }
+                let chunks = null;
+                if (parallel && bFront.n >= 6000) chunks = yield {front:bFront,deadline};
+                if (!chunks) chunks = [this.expandReverse(bFront,deadline)];
+                for (const chunk of chunks) {
+                    if (!chunk || Date.now()>deadline) return stop('time');
+                    for (let i=0;i<chunk.length;i+=2) {
+                        const plo=chunk[i],phi=chunk[i+1];
+                        const full = seen.count >= maxStates;
+                        const tag = full ? seen.get(plo, phi) : seen.insert(plo, phi, nextDepth * 2 + 1);
+                        if (full && tag === -1) return stop('states');
+                        if (tag === -1) next.push(plo, phi);
+                        else if ((tag & 1) !== 1) {
+                            const other = tag >>> 1;
+                            const result = this.rebuildExactPath(seen, plo, phi, other, nextDepth);
+                            result.searchStats = { states: seen.count, workers:this.parallelWorkers, lookahead: this.lookahead, forwardDepth: other, backwardDepth: nextDepth };
+                            return { done: true, result };
                         }
-                    }
-                    if ((i & 255) === 255) {
-                        if (Date.now() > deadline) return stop('time');
-                        if (seen.count > maxStates) return stop('states');
                     }
                 }
                 bFront = next;
@@ -988,7 +1102,7 @@ class Solver {
         return { success: false, reason };
     }
 
-    solve(maxNodes = 3000000, maxMillis = 9500) {
+    *search(maxNodes, maxMillis, parallel) {
         const t0 = Date.now();
         const hasLimit = maxMillis > 0;
         const finalDeadline = hasLimit ? t0 + maxMillis : Infinity;
@@ -1002,7 +1116,7 @@ class Solver {
             return this.makeResult([], 'Optimal solution in 0 steps');
         }
 
-        const exact = this.solveBidirectional(exactDeadline, maxNodes);
+        const exact = yield* this.layers(exactDeadline,maxNodes,parallel);
         if (exact.done) return exact.result;
 
         const beam = this.solveBeam(finalDeadline, maxNodes);
