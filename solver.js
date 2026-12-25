@@ -245,6 +245,7 @@ class DepthSet {
     // Adds the state when it is new and returns -1; otherwise returns the stored depth.
     insert(lo, hi, depth) {
         if (this.count >= this.limit) this.grow();
+        if (depth > 65535 && this.depth.BYTES_PER_ELEMENT === 2) this.depth = new Uint32Array(this.depth);
         const keys = this.keys;
         let slot = this.hash(lo, hi);
         while (true) {
@@ -270,7 +271,7 @@ class DepthSet {
         this.mask = this.slots - 1;
         this.limit = Math.floor(this.slots * 0.75);
         this.keys = new Int32Array(this.slots * 2);
-        this.depth = new Uint16Array(this.slots);
+        this.depth = new oldDepth.constructor(this.slots);
         const keys = this.keys;
         for (let s = 0; s < oldDepth.length; s++) {
             const lo = oldKeys[2 * s];
@@ -601,8 +602,14 @@ class Solver {
 
         // For each pair of lines, cache which directions have at least
         // one preimage on BOTH lines. Full segments may stay stationary.
-        this.pairs = Array.from({length:4}, (_, d) => Array.from({length:4},
-            (_, i) => this.makePairs(d < 2 ? this.revCols : this.revRows, d|2, i)));
+        this.pairs = Array.from({length:4}, (_,d) => Array(4));
+        const cache = new Map();
+        for (let d = 0; d < 4; d++) for (let i = 0; i < 4; i++) {
+            const walls = d < 2 ? this.colWalls : this.rowWalls;
+            const key = ((d & 1) << 16) | walls[2*i] | walls[2*i+1] << 8;
+            if (!cache.has(key)) cache.set(key, this.makePairs(d<2 ? this.revCols : this.revRows, d|2, i));
+            this.pairs[d][i] = cache.get(key);
+        }
         const build = tables => Array.from({length: 4}, (_, i) => {
             const flag = count => count === 1 ? 17 : count ? 1 : 0;
             const valid = r => Uint8Array.from({length: 256}, (_, x) =>
@@ -617,11 +624,17 @@ class Solver {
     }
 
     transpose(a, b) {
-        const l = this.colLo, h = this.colHi;
-        const u = a & 255, v = a >>> 8 & 255, w = a >>> 16 & 255, x = a >>> 24;
-        const y = b & 255, z = b >>> 8 & 255, p = b >>> 16 & 255, q = b >>> 24;
-        this.ta = l[0][u] | l[1][v] | l[2][w] | l[3][x] | l[4][y] | l[5][z] | l[6][p] | l[7][q];
-        this.tb = h[0][u] | h[1][v] | h[2][w] | h[3][x] | h[4][y] | h[5][z] | h[6][p] | h[7][q];
+        // Exchange 1-, 2-, then 4-bit groups across the diagonal.
+        let t = (a ^ (a >>> 7)) & 0x00aa00aa;
+        a ^= t ^ (t << 7);
+        t = (b ^ (b >>> 7)) & 0x00aa00aa;
+        b ^= t ^ (t << 7);
+        t = (a ^ (a >>> 14)) & 0x0000cccc;
+        a ^= t ^ (t << 14);
+        t = (b ^ (b >>> 14)) & 0x0000cccc;
+        b ^= t ^ (t << 14);
+        this.ta = (a & 0x0f0f0f0f) | ((b & 0x0f0f0f0f) << 4);
+        this.tb = ((a >>> 4) & 0x0f0f0f0f) | (b & 0xf0f0f0f0);
     }
 
     canonical(a, b) {
@@ -641,20 +654,21 @@ class Solver {
         return set.get(this.ca, this.cb);
     }
 
-    // Pack the possible predecessors of two adjacent lines in one list.
-    // The list is materialized only for pairs encountered during search.
+    // Each 16-bit input pair occurs once across all output lists.
+    // Store contiguous ranges, avoiding closures and sparse JS arrays.
     makePairs(tables, d, i) {
-        const cache = new Array(65536);
-        const left = tables[d][2 * i], right = tables[d][2 * i + 1];
-        return key => {
-            let out = cache[key];
-            if (out) return out;
+        const left = tables[d][2*i], right = tables[d][2*i+1];
+        const offsets = new Uint32Array(65537);
+        const values = new Uint16Array(65536);
+        let n = 0;
+        for (let key = 0; key < 65536; key++) {
+            offsets[key] = n;
             const a = left[key & 255], b = right[key >>> 8];
-            out = [];
             for (let j = 0; j < a.length; j++)
-                for (let k = 0; k < b.length; k++) out.push(a[j] | b[k] << 8);
-            return cache[key] = out;
-        };
+                for (let k = 0; k < b.length; k++) values[n++] = a[j] | b[k] << 8;
+        }
+        offsets[65536] = n;
+        return { offsets, values };
     }
 
     // Bits 0..3: U, D, L, R have preimages. Bits 4..7: the preimage is unique.
@@ -684,12 +698,15 @@ class Solver {
             if (!(mask & (1 << k)) || (k === (d ^ 1) && (mask & (16 << k)))) continue;
             const l = k < 2 ? x : a, h = k < 2 ? y : b;
             const p = this.pairs[k];
-            const A = p[0](l & 65535), B = p[1](l >>> 16), C = p[2](h & 65535), D = p[3](h >>> 16);
-            for (let i = 0; i < A.length; i++) for (let j = 0; j < B.length; j++) {
-                const u = A[i] | B[j] << 16;
-                for (let r = 0; r < C.length; r++) for (let s = 0; s < D.length; s++) {
+            const a0 = l & 65535, a1 = l >>> 16, a2 = h & 65535, a3 = h >>> 16;
+            const e0 = p[0].offsets, e1 = p[1].offsets, e2 = p[2].offsets, e3 = p[3].offsets;
+            const v0 = p[0].values, v1 = p[1].values, v2 = p[2].values, v3 = p[3].values;
+            const end0 = e0[a0+1], end1 = e1[a1+1], end2 = e2[a2+1], end3 = e3[a3+1];
+            for (let j0=e0[a0]; j0<end0; j0++) for (let j1=e1[a1]; j1<end1; j1++) {
+                const u = v0[j0] | v1[j1] << 16;
+                for (let j2=e2[a2]; j2<end2; j2++) for (let j3=e3[a3]; j3<end3; j3++) {
                     if (--this.workLeft < 0) return true;
-                    const v = C[r] | D[s] << 16;
+                    const v = v2[j2] | v3[j3] << 16;
                     if (l === u && h === v) continue;
                     this.transpose(u, v);
                     const z = k < 2 ? this.ta : u, w = k < 2 ? this.tb : v;
@@ -709,10 +726,11 @@ class Solver {
     solveBidirectional(deadline, maxStates) {
         this.initReverseFilter();
         let candidates = 0;
-        const F = new DepthSet();
-        const B = new DepthSet();
-        F.insert(this.startLo, this.startHi, 0);
-        B.insert(this.goalLo, this.goalHi, 0);
+        // One shared visited table. Even labels come from the start,
+        // odd labels from the goal. A collision reveals the other depth.
+        const seen = new DepthSet();
+        seen.insert(this.startLo, this.startHi, 0);
+        seen.insert(this.goalLo, this.goalHi, 1);
 
         let fFront = new PairList();
         let bFront = new PairList();
@@ -724,12 +742,12 @@ class Solver {
         const stop = (reason) => ({
             done: false,
             reason,
-            stats: { forwardDepth: fDepth, backwardDepth: bDepth, states: F.count + B.count }
+            stats: { forwardDepth: fDepth, backwardDepth: bDepth, states: seen.count }
         });
 
         while (fFront.n > 0 && bFront.n > 0) {
             if (Date.now() > deadline) return stop('time');
-            if (F.count + B.count > maxStates) return stop('states');
+            if (seen.count > maxStates) return stop('states');
 
             if (fFront.n <= bFront.n) {
                 const nextDepth = fDepth + 1;
@@ -743,19 +761,19 @@ class Solver {
                         this.canonical(this.nlo, this.nhi);
                         const nlo = this.ca, nhi = this.cb;
                         if (nlo === lo && nhi === hi) continue;
-                        if (F.count + B.count >= maxStates) return stop('states');
-                        if (F.insert(nlo, nhi, nextDepth) !== -1) continue;
-                        next.push(nlo, nhi);
-                        const other = B.get(nlo, nhi);
-                        if (other !== -1) {
-                            const result = this.rebuildExactPath(F, B, nlo, nhi, nextDepth, other);
-                            result.searchStats = { states: F.count + B.count, forwardDepth: nextDepth, backwardDepth: other };
+                        if (seen.count >= maxStates) return stop('states');
+                        const tag = seen.insert(nlo, nhi, nextDepth * 2);
+                        if (tag === -1) next.push(nlo, nhi);
+                        else if ((tag & 1) !== 0) {
+                            const other = tag >>> 1;
+                            const result = this.rebuildExactPath(seen, nlo, nhi, nextDepth, other);
+                            result.searchStats = { states: seen.count, forwardDepth: nextDepth, backwardDepth: other };
                             return { done: true, result };
                         }
                     }
                     if ((i & 1023) === 1023) {
                         if (Date.now() > deadline) return stop('time');
-                        if (F.count + B.count > maxStates) return stop('states');
+                        if (seen.count > maxStates) return stop('states');
                     }
                 }
                 fFront = next;
@@ -773,12 +791,15 @@ class Solver {
                         if (!(mask & (1 << d))) continue;
                         const l = d < 2 ? x : lo, h = d < 2 ? y : hi;
                         const p = this.pairs[d];
-                        const A = p[0](l & 65535), B0 = p[1](l >>> 16), C = p[2](h & 65535), D = p[3](h >>> 16);
-                        for (let j = 0; j < A.length; j++) for (let k = 0; k < B0.length; k++) {
-                            const u = A[j] | B0[k] << 16;
-                            for (let r = 0; r < C.length; r++) for (let s = 0; s < D.length; s++) {
+                        const a0 = l & 65535, a1 = l >>> 16, a2 = h & 65535, a3 = h >>> 16;
+                        const e0 = p[0].offsets, e1 = p[1].offsets, e2 = p[2].offsets, e3 = p[3].offsets;
+                        const v0 = p[0].values, v1 = p[1].values, v2 = p[2].values, v3 = p[3].values;
+                        const end0 = e0[a0+1], end1 = e1[a1+1], end2 = e2[a2+1], end3 = e3[a3+1];
+                        for (let j0=e0[a0]; j0<end0; j0++) for (let j1=e1[a1]; j1<end1; j1++) {
+                            const u = v0[j0] | v1[j1] << 16;
+                            for (let j2=e2[a2]; j2<end2; j2++) for (let j3=e3[a3]; j3<end3; j3++) {
                                 if ((++candidates & 16383) === 0 && Date.now() > deadline) return stop('time');
-                                const v = C[r] | D[s] << 16;
+                                const v = v2[j2] | v3[j3] << 16;
                                 if (u === l && v === h) continue;
                                 this.transpose(u, v);
                                 let plo = d < 2 ? this.ta : u, phi = d < 2 ? this.tb : v;
@@ -791,13 +812,13 @@ class Solver {
                                 if (ca === lo && cb === hi) continue;
                                 if ((plo !== this.startLo || phi !== this.startHi) && !this.probe(plo, phi, tx, ty, flags, d, lo, hi)) continue;
                                 plo = ca; phi = cb;
-                                if (F.count + B.count >= maxStates) return stop('states');
-                                if (B.insert(plo, phi, nextDepth) !== -1) continue;
-                                next.push(plo, phi);
-                                const other = F.get(plo, phi);
-                                if (other !== -1) {
-                                    const result = this.rebuildExactPath(F, B, plo, phi, other, nextDepth);
-                                    result.searchStats = { states: F.count + B.count, forwardDepth: other, backwardDepth: nextDepth };
+                                if (seen.count >= maxStates) return stop('states');
+                                const tag = seen.insert(plo, phi, nextDepth * 2 + 1);
+                                if (tag === -1) next.push(plo, phi);
+                                else if ((tag & 1) !== 1) {
+                                    const other = tag >>> 1;
+                                    const result = this.rebuildExactPath(seen, plo, phi, other, nextDepth);
+                                    result.searchStats = { states: seen.count, forwardDepth: other, backwardDepth: nextDepth };
                                     return { done: true, result };
                                 }
                             }
@@ -805,7 +826,7 @@ class Solver {
                     }
                     if ((i & 255) === 255) {
                         if (Date.now() > deadline) return stop('time');
-                        if (F.count + B.count > maxStates) return stop('states');
+                        if (seen.count > maxStates) return stop('states');
                     }
                 }
                 bFront = next;
@@ -819,7 +840,7 @@ class Solver {
     // Walks from the meeting state back to the start (using forward depths) and on to the goal
     // (using backward depths). No parent pointers are stored, so every step looks for a
     // neighbour whose depth label is exactly one smaller.
-    rebuildExactPath(F, B, lo, hi, forwardDepth, backwardDepth) {
+    rebuildExactPath(seen, lo, hi, forwardDepth, backwardDepth) {
         const prefix = [];
         let curLo = lo;
         let curHi = hi;
@@ -832,7 +853,7 @@ class Solver {
                 if (count < 0) return this.fail('Internal error: too many predecessors while rebuilding the path.');
                 const buf = this.predBuf;
                 for (let k = 0; k < count; k++) {
-                    if (this.lookup(F, buf[2 * k], buf[2 * k + 1]) === level - 1) {
+                    if (this.lookup(seen, buf[2 * k], buf[2 * k + 1]) === 2 * (level - 1)) {
                         prefix.push(d);
                         curLo = buf[2 * k];
                         curHi = buf[2 * k + 1];
@@ -852,7 +873,7 @@ class Solver {
             let found = false;
             for (let d = 0; d < 4 && !found; d++) {
                 this.move(curLo, curHi, d);
-                if (this.lookup(B, this.nlo, this.nhi) === level - 1) {
+                if (this.lookup(seen, this.nlo, this.nhi) === 2 * level - 1) {
                     suffix.push(d);
                     curLo = this.nlo;
                     curHi = this.nhi;
@@ -999,6 +1020,7 @@ class Solver {
         );
     }
 }
+
 
 
 
