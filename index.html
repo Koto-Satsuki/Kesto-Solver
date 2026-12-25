@@ -6,10 +6,7 @@
     <meta name="color-scheme" content="dark">
     <meta name="description" content="Solver for Kesto puzzles: place walls, targets and blocks, then find the shortest sequence of moves.">
     <title>Kesto Pathfinder</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Saira:wght@400&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="style.css?v=7">
+    <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
     <div class="app-container">
@@ -94,8 +91,8 @@
                 </div>
 
                 <p class="settings-hint">
-                    Long puzzles with many blocks can need over 20M states and half a minute.
-                    Memory is only used when the search needs it, roughly 20 to 25 MB per million states.
+                    Start with 30M states and 60s. The solver compares both search directions.
+                    Reverse search can use up to 9 workers.
                 </p>
 
                 <button id="btn-reset-settings" class="settings-reset" type="button">Reset defaults</button>
@@ -103,7 +100,10 @@
         </main>
     </div>
 
-    <script src="solver.js?v=3"></script>
-    <script src="app.js?v=3"></script>
+    <script src="solver.js?v=8"></script>
+    <script src="app.js?v=8"></script>
 </body>
 </html>
+
+
+
