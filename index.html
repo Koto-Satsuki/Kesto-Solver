@@ -6,6 +6,9 @@
     <meta name="color-scheme" content="dark">
     <meta name="description" content="Solver for Kesto puzzles: place walls, targets and blocks, then find the shortest sequence of moves.">
     <title>Kesto Pathfinder</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Saira:wght@400&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
@@ -65,6 +68,11 @@
                         <div class="path-display" id="path-display"></div>
                     </div>
                 </div>
+
+                <div class="music-panel">
+                    <button id="btn-bgm" class="action-btn secondary" type="button">♪ Play BGM</button>
+                    <div id="bgm-player"></div>
+                </div>
             </div>
 
             <div class="board-container">
@@ -102,8 +110,6 @@
 
     <script src="solver.js?v=8"></script>
     <script src="app.js?v=8"></script>
+    <script src="bgm.js?v=1"></script>
 </body>
 </html>
-
-
-
