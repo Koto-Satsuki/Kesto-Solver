@@ -601,9 +601,12 @@ class Solver {
 
         // For each pair of lines, cache which directions have at least
         // one preimage on BOTH lines. Full segments may stay stationary.
+        this.pairs = Array.from({length:4}, (_, d) => Array.from({length:4},
+            (_, i) => this.makePairs(d < 2 ? this.revCols : this.revRows, d|2, i)));
         const build = tables => Array.from({length: 4}, (_, i) => {
+            const flag = count => count === 1 ? 17 : count ? 1 : 0;
             const valid = r => Uint8Array.from({length: 256}, (_, x) =>
-                (tables[2][r][x].length ? 1 : 0) | (tables[3][r][x].length ? 2 : 0));
+                flag(tables[2][r][x].length) | (flag(tables[3][r][x].length) << 1));
             const a = valid(i * 2), b = valid(i * 2 + 1);
             const pair = new Uint8Array(65536);
             for (let x = 0; x < pair.length; x++) pair[x] = a[x & 255] & b[x >>> 8];
@@ -638,18 +641,74 @@ class Solver {
         return set.get(this.ca, this.cb);
     }
 
-    hasIncoming(a, b) {
-        const h = this.horizontal, v = this.vertical;
-        return (h[0][a & 65535] & h[1][a >>> 16] & h[2][b & 65535] & h[3][b >>> 16]) |
-            (v[0][this.ta & 65535] & v[1][this.ta >>> 16] & v[2][this.tb & 65535] & v[3][this.tb >>> 16]);
+    // Pack the possible predecessors of two adjacent lines in one list.
+    // The list is materialized only for pairs encountered during search.
+    makePairs(tables, d, i) {
+        const cache = new Array(65536);
+        const left = tables[d][2 * i], right = tables[d][2 * i + 1];
+        return key => {
+            let out = cache[key];
+            if (out) return out;
+            const a = left[key & 255], b = right[key >>> 8];
+            out = [];
+            for (let j = 0; j < a.length; j++)
+                for (let k = 0; k < b.length; k++) out.push(a[j] | b[k] << 8);
+            return cache[key] = out;
+        };
     }
 
-    // Expand a complete BFS layer on the smaller side, giving a little
-    // more weight to reverse layers (they generate more candidates).
+    // Bits 0..3: U, D, L, R have preimages. Bits 4..7: the preimage is unique.
+    incoming(a, b, x, y) {
+        const h = this.horizontal, v = this.vertical;
+        const m = h[0][a & 65535] & h[1][a >>> 16] & h[2][b & 65535] & h[3][b >>> 16];
+        const n = v[0][x & 65535] & v[1][x >>> 16] & v[2][y & 65535] & v[3][y >>> 16];
+        return m << 2 | n;
+    }
+
+    // A shortest prefix cannot pass through its own successor. In each
+    // wall-delimited line, moving d, opposite(d), d is equivalent to d.
+    // Hence if P has only one parent, via opposite(d), that parent is
+    // exactly move(P, d), the state we just expanded.
+    viable(mask, d) {
+        const reverse = 1 << (d ^ 1);
+        return (mask & 15) && mask !== (reverse * 17);
+    }
+
+    // Look back two extra moves, excluding self-loops and immediate
+    // reversals. A shortest path never repeats a board. Reaching the
+    // start is always sufficient. Look only for a witness and give
+    // up conservatively if the local work limit is exceeded.
+    probe(a, b, x, y, mask, d, lo, hi, depth = 2) {
+        if (depth === 2) this.workLeft = 64;
+        for (let k = 0; k < 4; k++) {
+            if (!(mask & (1 << k)) || (k === (d ^ 1) && (mask & (16 << k)))) continue;
+            const l = k < 2 ? x : a, h = k < 2 ? y : b;
+            const p = this.pairs[k];
+            const A = p[0](l & 65535), B = p[1](l >>> 16), C = p[2](h & 65535), D = p[3](h >>> 16);
+            for (let i = 0; i < A.length; i++) for (let j = 0; j < B.length; j++) {
+                const u = A[i] | B[j] << 16;
+                for (let r = 0; r < C.length; r++) for (let s = 0; s < D.length; s++) {
+                    if (--this.workLeft < 0) return true;
+                    const v = C[r] | D[s] << 16;
+                    if (l === u && h === v) continue;
+                    this.transpose(u, v);
+                    const z = k < 2 ? this.ta : u, w = k < 2 ? this.tb : v;
+                    if (z === lo && w === hi) continue;
+                    if (z === this.startLo && w === this.startHi) return true;
+                    const flags = k < 2 ? this.incoming(z, w, u, v) : this.incoming(u, v, this.ta, this.tb);
+                    if (!this.viable(flags, k)) continue;
+                    if (depth === 1 || this.probe(z, w, k < 2 ? u : this.ta, k < 2 ? v : this.tb, flags, k, a, b, depth - 1)) return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Expand a complete BFS layer on the smaller side.
     // The first intersection is optimal: before expanding, the disjoint
     // balls exclude every path of length <= fDepth + bDepth.
     solveBidirectional(deadline, maxStates) {
         this.initReverseFilter();
+        let candidates = 0;
         const F = new DepthSet();
         const B = new DepthSet();
         F.insert(this.startLo, this.startHi, 0);
@@ -672,7 +731,7 @@ class Solver {
             if (Date.now() > deadline) return stop('time');
             if (F.count + B.count > maxStates) return stop('states');
 
-            if (fFront.n * 4 <= bFront.n * 5) {
+            if (fFront.n <= bFront.n) {
                 const nextDepth = fDepth + 1;
                 const next = new PairList();
                 for (let i = 0; i < fFront.n; i++) {
@@ -707,29 +766,40 @@ class Solver {
                 for (let i = 0; i < bFront.n; i++) {
                     const lo = bFront.buf[2 * i];
                     const hi = bFront.buf[2 * i + 1];
-                    this.unpack(lo, hi);
-                    this.prepareColumns();
+                    this.transpose(lo, hi);
+                    const x = this.ta, y = this.tb;
+                    const mask = this.incoming(lo, hi, x, y);
                     for (let d = 0; d < 4; d++) {
-                        const count = this.fillPredecessors(d, maxStates - (F.count + B.count));
-                        if (count < 0) return stop('states');
-                        const buf = this.predBuf;
-                        for (let k = 0; k < count; k++) {
-                            let plo = buf[2 * k], phi = buf[2 * k + 1];
-                            this.transpose(plo, phi);
-                            // Every reachable non-start state has a last move.
-                            if (!this.hasIncoming(plo, phi) &&
-                                (plo !== this.startLo || phi !== this.startHi)) continue;
-                            this.canonical(plo, phi);
-                            plo = this.ca;
-                            phi = this.cb;
-                            if (plo === lo && phi === hi) continue;
-                            if (B.insert(plo, phi, nextDepth) !== -1) continue;
-                            next.push(plo, phi);
-                            const other = F.get(plo, phi);
-                            if (other !== -1) {
-                                const result = this.rebuildExactPath(F, B, plo, phi, other, nextDepth);
-                                result.searchStats = { states: F.count + B.count, forwardDepth: other, backwardDepth: nextDepth };
-                                return { done: true, result };
+                        if (!(mask & (1 << d))) continue;
+                        const l = d < 2 ? x : lo, h = d < 2 ? y : hi;
+                        const p = this.pairs[d];
+                        const A = p[0](l & 65535), B0 = p[1](l >>> 16), C = p[2](h & 65535), D = p[3](h >>> 16);
+                        for (let j = 0; j < A.length; j++) for (let k = 0; k < B0.length; k++) {
+                            const u = A[j] | B0[k] << 16;
+                            for (let r = 0; r < C.length; r++) for (let s = 0; s < D.length; s++) {
+                                if ((++candidates & 16383) === 0 && Date.now() > deadline) return stop('time');
+                                const v = C[r] | D[s] << 16;
+                                if (u === l && v === h) continue;
+                                this.transpose(u, v);
+                                let plo = d < 2 ? this.ta : u, phi = d < 2 ? this.tb : v;
+                                const tx = d < 2 ? u : this.ta, ty = d < 2 ? v : this.tb;
+                                const flags = this.incoming(plo, phi, tx, ty);
+                                if ((plo !== this.startLo || phi !== this.startHi) && !this.viable(flags, d)) continue;
+                                this.ta = tx; this.tb = ty;
+                                this.canonical(plo, phi);
+                                const ca = this.ca, cb = this.cb;
+                                if (ca === lo && cb === hi) continue;
+                                if ((plo !== this.startLo || phi !== this.startHi) && !this.probe(plo, phi, tx, ty, flags, d, lo, hi)) continue;
+                                plo = ca; phi = cb;
+                                if (F.count + B.count >= maxStates) return stop('states');
+                                if (B.insert(plo, phi, nextDepth) !== -1) continue;
+                                next.push(plo, phi);
+                                const other = F.get(plo, phi);
+                                if (other !== -1) {
+                                    const result = this.rebuildExactPath(F, B, plo, phi, other, nextDepth);
+                                    result.searchStats = { states: F.count + B.count, forwardDepth: other, backwardDepth: nextDepth };
+                                    return { done: true, result };
+                                }
                             }
                         }
                     }
@@ -901,7 +971,8 @@ class Solver {
         const t0 = Date.now();
         const hasLimit = maxMillis > 0;
         const finalDeadline = hasLimit ? t0 + maxMillis : Infinity;
-        const exactDeadline = hasLimit ? t0 + maxMillis * EXACT_TIME_SHARE : Infinity;
+        // Reserve 20% for fallback on short runs, but at most four seconds.
+        const exactDeadline = hasLimit ? t0 + Math.max(maxMillis * EXACT_TIME_SHARE, maxMillis - 4000) : Infinity;
 
         const problem = this.validate();
         if (problem) return this.fail(problem);
@@ -928,5 +999,11 @@ class Solver {
         );
     }
 }
+
+
+
+
+
+
 
 
