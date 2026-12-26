@@ -1,4 +1,4 @@
-// Kesto solver.
+// Kesto Pathfinder V9.
 //
 // Board: 8x8. Every move (U/D/L/R) pushes ALL blocks one cell in that direction.
 // A block that is blocked (wall, board edge, or a blocked block in front of it)
@@ -962,7 +962,7 @@ class Solver {
         this.parallelWorkers=1;
         const remaining = deadline - Date.now();
         const tight = maxStates < 3500000 && remaining >= 55000;
-        const depth = tight ? 10 : parallel || maxStates < 5500000 && remaining >= 55000 ? 8
+        const depth = tight ? 10 : parallel || (maxStates >= 20000000 && remaining >= 45000) || maxStates < 5500000 && remaining >= 55000 ? 8
                     : maxStates <= 12500000 && remaining >= 70000 ? 6 : 2;
         this.initProbes(depth, depth === 10 ? 384 : depth === 8 ? 240 : depth === 6 ? 160 : 64);
         const forwardWeight = depth >= 8 ? 2 : 1;
@@ -979,7 +979,7 @@ class Solver {
         bFront.push(this.goalLo, this.goalHi);
         let fDepth = 0;
         let bDepth = 0;
-        let forwardOnly = false;
+        let forwardOnly = false, forwardGrowth = 1, reverseGrowth = 1, reverseMillis = 0;
 
         const stop = (reason) => ({
             done: false,
@@ -991,18 +991,26 @@ class Solver {
             if (Date.now() > deadline) return stop('time');
             if (seen.count > maxStates) return stop('states');
 
-            // After the pilot layers, a sustained lead indicates much
-            // faster growth on the reverse side. Keep the existing goal
-            // ball for intersections while extending only the start side.
-            if (fDepth >= 6 && fDepth >= bDepth + 3) forwardOnly = seen.forwardHeavy = true;
+            // Estimate the cost of the next reverse layer using the last
+            // completed layer. Only change scheduling, never discard states.
+            const headroom = maxStates - seen.count;
+            const estimate = bFront.n * Math.max(1, reverseGrowth);
+            const costly = (forwardGrowth < 2.25 && bFront.n > 4 * fFront.n) ||
+                estimate > headroom * 0.04 ||
+                reverseMillis * reverseGrowth > (deadline - Date.now()) * 0.35;
+            if (fDepth >= 6 && fDepth >= bDepth + 3 && costly) {
+                forwardOnly = seen.forwardHeavy = true;
+            }
             if (forwardOnly || fFront.n * forwardWeight <= bFront.n) {
                 const nextDepth = fDepth + 1;
                 const next = new PairList();
                 const hit = this.expandForward(fFront, next, seen, nextDepth, deadline, maxStates, stop, forwardOnly);
                 if (hit) return hit;
+                forwardGrowth = next.n / fFront.n;
                 fFront = next;
                 fDepth = nextDepth;
             } else {
+                const started = Date.now();
                 const nextDepth = bDepth + 1;
                 const next = new PairList();
                 let chunks = null;
@@ -1024,6 +1032,8 @@ class Solver {
                         }
                     }
                 }
+                reverseGrowth = next.n / bFront.n;
+                reverseMillis = Date.now() - started;
                 bFront = next;
                 bDepth = nextDepth;
             }
@@ -1103,7 +1113,39 @@ class Solver {
 
     // Keeps the `width` best states per level. Only states that were actually kept
     // are remembered, so a pruned state may come back by another route later.
-    beamPass(width, deadline, maxStates) {
+    // Match the whole target pattern even when displaced. Used only in
+    // the fallback. A partial match never certifies a solution.
+    translatedGoals() {
+        const masks = [];
+        for (let dr=-7;dr<=7;dr++) for (let dc=-7;dc<=7;dc++) {
+            const rows = new Uint8Array(8);
+            let count = 0;
+            for (let r=0;r<8;r++) {
+                if (r+dr<0 || r+dr>=8) continue;
+                rows[r+dr] = dc<0 ? this.rowTargets[r]>>>-dc : this.rowTargets[r]<<dc;
+                count += popcountByte(rows[r+dr]);
+            }
+            if (count===this.targetCount) masks.push(packLo(rows),packHi(rows));
+        }
+        return Int32Array.from(masks);
+    }
+
+    shapeScore(lo, hi, masks) {
+        let best = 0;
+        for (let i=0;i<masks.length;i+=2) {
+            let a = lo & masks[i], b = hi & masks[i+1];
+            a -= (a>>>1)&0x55555555;
+            b -= (b>>>1)&0x55555555;
+            a = (a&0x33333333) + ((a>>>2)&0x33333333);
+            b = (b&0x33333333) + ((b>>>2)&0x33333333);
+            const n = ((a+(a>>>4))&0x0f0f0f0f) + ((b+(b>>>4))&0x0f0f0f0f);
+            best = Math.max(best,Math.imul(n,0x01010101)>>>24);
+        }
+        const tie = Math.imul(lo ^ Math.imul(hi,0x85ebca6b),0x9e3779b1)>>>25;
+        return (this.targetCount-best)*128 + tie;
+    }
+
+    beamPass(width, deadline, maxStates, masks=null, maxDepth=BEAM_MAX_DEPTH) {
         const S = new StateStore(14);
         const root = S.add(this.startLo, this.startHi, -1, 0, 0);
         let beam = [root];
@@ -1116,7 +1158,7 @@ class Solver {
         const cScore = new Int32Array(candCap);
         const order = new Int32Array(candCap);
 
-        for (let depth = 0; depth < BEAM_MAX_DEPTH; depth++) {
+        for (let depth = 0; depth < maxDepth; depth++) {
             let n = 0;
             for (let b = 0; b < beam.length; b++) {
                 const node = beam[b];
@@ -1137,7 +1179,7 @@ class Solver {
                     }
 
                     if (S.find(nlo, nhi) !== -1) continue;
-                    const score = this.beamScore(nlo, nhi);
+                    const score = masks ? this.shapeScore(nlo,nhi,masks) : this.beamScore(nlo, nhi);
                     if (score >= INF) continue;
                     cLo[n] = nlo;
                     cHi[n] = nhi;
@@ -1173,6 +1215,14 @@ class Solver {
     // Heuristic fallback: wider and wider beams until the time or state budget runs out.
     solveBeam(deadline, maxStates) {
         let reason = 'no candidates left';
+        if (this.targetCount >= 6 && maxStates >= 200000 && deadline-Date.now()>500) {
+            const masks = this.translatedGoals();
+            if (masks.length >= 8) {
+                const trial = this.beamPass(18000, Math.min(deadline,Date.now()+1800),
+                    maxStates, masks, 56);
+                if (trial.success) return trial;
+            }
+        }
         for (let i = 0; i < BEAM_WIDTHS.length; i++) {
             if (Date.now() > deadline) return { success: false, reason: 'time' };
             const result = this.beamPass(BEAM_WIDTHS[i], deadline, maxStates);
