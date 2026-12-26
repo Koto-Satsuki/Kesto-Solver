@@ -1,4 +1,4 @@
-// Kesto Pathfinder V9.
+// Kesto Pathfinder V9.1.
 //
 // Board: 8x8. Every move (U/D/L/R) pushes ALL blocks one cell in that direction.
 // A block that is blocked (wall, board edge, or a blocked block in front of it)
@@ -995,9 +995,10 @@ class Solver {
             // completed layer. Only change scheduling, never discard states.
             const headroom = maxStates - seen.count;
             const estimate = bFront.n * Math.max(1, reverseGrowth);
-            const costly = (forwardGrowth < 2.25 && bFront.n > 4 * fFront.n) ||
+            const costly = (forwardGrowth < 2.1 && bFront.n > 4 * fFront.n) ||
                 estimate > headroom * 0.04 ||
-                reverseMillis * reverseGrowth > (deadline - Date.now()) * 0.35;
+                (reverseMillis * reverseGrowth > (deadline - Date.now()) * 0.35 &&
+                 (reverseMillis > 1000 || deadline - Date.now() < 15000));
             if (fDepth >= 6 && fDepth >= bDepth + 3 && costly) {
                 forwardOnly = seen.forwardHeavy = true;
             }
@@ -1218,7 +1219,7 @@ class Solver {
         if (this.targetCount >= 6 && maxStates >= 200000 && deadline-Date.now()>500) {
             const masks = this.translatedGoals();
             if (masks.length >= 8) {
-                const trial = this.beamPass(18000, Math.min(deadline,Date.now()+1800),
+                const trial = this.beamPass(18000, Math.min(deadline,Date.now()+6000),
                     maxStates, masks, 56);
                 if (trial.success) return trial;
             }
@@ -1237,8 +1238,8 @@ class Solver {
         const t0 = Date.now();
         const hasLimit = maxMillis > 0;
         const finalDeadline = hasLimit ? t0 + maxMillis : Infinity;
-        // Reserve 20% for fallback on short runs, but at most four seconds.
-        const exactDeadline = hasLimit ? t0 + Math.max(maxMillis * EXACT_TIME_SHARE, maxMillis - 4000) : Infinity;
+        // Reserve 20% for fallback on short runs, but at most eight seconds.
+        const exactDeadline = hasLimit ? t0 + Math.max(maxMillis * EXACT_TIME_SHARE, maxMillis - 8000) : Infinity;
 
         const problem = this.validate();
         if (problem) return this.fail(problem);
@@ -1248,10 +1249,19 @@ class Solver {
         }
 
         const exact = yield* this.layers(exactDeadline,maxNodes,parallel);
-        if (exact.done) return exact.result;
+        if (exact.done) {
+            exact.result.message += ' · V9.1';
+            return exact.result;
+        }
 
         const beam = this.solveBeam(finalDeadline, maxNodes);
-        if (beam.success) return beam;
+        if (beam.success) {
+            const stats = exact.stats;
+            beam.message += ' · V9.1 · Exact stopped (' + exact.reason + ')' +
+                (stats ? ' · ' + stats.states.toLocaleString('en-US') + ' states · ' +
+                stats.forwardDepth + ' + ' + stats.backwardDepth : '');
+            return beam;
+        }
 
         const describe = (reason) => (reason === 'time' ? 'time limit reached'
             : reason === 'states' ? 'state budget reached' : reason);
@@ -1259,7 +1269,7 @@ class Solver {
             ? ` after ${exact.stats.states.toLocaleString('en-US')} states (searched ${exact.stats.forwardDepth} steps from the start and ${exact.stats.backwardDepth} back from the targets)`
             : '';
         return this.fail(
-            `No solution found. This does not mean the puzzle is unsolvable. Exact search stopped (${describe(exact.reason)})${progress}; ` +
+            `No solution found. V9.1 · This does not mean the puzzle is unsolvable. Exact search stopped (${describe(exact.reason)})${progress}; ` +
             `beam search stopped (${describe(beam.reason)}). ` +
             'Try a longer time limit or a larger state budget.'
         );
@@ -1271,6 +1281,13 @@ class Solver {
 
 
 
+
+
+// Mark the loaded script separately from the version returned by the worker.
+if (typeof document !== 'undefined' && document.getElementById) {
+    const heading = document.querySelector?.('#status-panel h3');
+    if (heading) heading.textContent = 'Solver Status · V9.1';
+}
 
 
 
